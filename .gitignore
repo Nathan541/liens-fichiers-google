@@ -1,0 +1,6 @@
+node_modules/
+.DS_Store
+# Copie régénérée à chaque lancement des tests
+test/drive-view/
+# Ne jamais publier les réglages de Drive View (jetons OAuth)
+data.json

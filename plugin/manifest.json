@@ -1,0 +1,9 @@
+{
+  "id": "google-files-links",
+  "name": "Liens fichiers Google",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Affiche les Google Docs, Sheets, Slides, Forms et Drawings dans l'explorateur quand le coffre est monté avec Drive View, et les ouvre dans Google au clic. Ne modifie jamais leur contenu.",
+  "author": "Nathan Mollet",
+  "isDesktopOnly": false
+}

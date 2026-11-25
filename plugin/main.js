@@ -1,0 +1,869 @@
+/*
+ * Liens fichiers Google : module complémentaire pour le plugin « Drive View » d'Obsidian.
+ *
+ * Rôle : afficher les Google Docs, Sheets, Slides, Forms et Drawings du dossier Drive dans
+ * l'explorateur d'Obsidian (nom.gdoc, nom.gsheet, etc.) et les ouvrir dans Google au clic.
+ * Ce module ne lit ni ne modifie jamais le contenu d'un fichier Google.
+ *
+ * Fonctionnement : il se branche à l'exécution sur l'instance de Drive View (versions testées
+ * uniquement), sans toucher à ses fichiers. Une fois désactivé, Drive View retrouve son
+ * comportement d'origine.
+ *
+ * La construction de l'arborescence reprend la logique de Drive View (licence MIT,
+ * (c) Alex Sherman, https://github.com/alex-sherman/obsidian-drive-view).
+ */
+"use strict";
+
+const obsidian = require("obsidian");
+
+const LOG = "[Liens fichiers Google]";
+const DRIVE_VIEW_ID = "drive-view";
+const SUPPORTED_DRIVE_VIEW_VERSIONS = ["0.1.1"];
+const VIEW_TYPE = "google-file-link";
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const NATIVE_PREFIX = "application/vnd.google-apps.";
+
+const NATIVE_TYPES = {
+  "application/vnd.google-apps.document": { ext: "gdoc", label: "Google Docs", icon: "file-text", base: "https://docs.google.com/document/d/" },
+  "application/vnd.google-apps.spreadsheet": { ext: "gsheet", label: "Google Sheets", icon: "table", base: "https://docs.google.com/spreadsheets/d/" },
+  "application/vnd.google-apps.presentation": { ext: "gslides", label: "Google Slides", icon: "presentation", base: "https://docs.google.com/presentation/d/" },
+  "application/vnd.google-apps.form": { ext: "gform", label: "Google Forms", icon: "list-checks", base: "https://docs.google.com/forms/d/" },
+  "application/vnd.google-apps.drawing": { ext: "gdraw", label: "Google Drawings", icon: "pencil", base: "https://docs.google.com/drawings/d/" }
+};
+const EXTENSIONS = Object.keys(NATIVE_TYPES).map((mime) => NATIVE_TYPES[mime].ext);
+
+// ---------------------------------------------------------------------------
+// Fonctions pures (testables hors d'Obsidian)
+// ---------------------------------------------------------------------------
+
+// Mêmes règles que Drive View pour les chemins du coffre.
+function normalizeVaultPath(rawPath) {
+  if (!rawPath) return "";
+  let cleaned = String(rawPath).replace(/\\/g, "/").trim();
+  cleaned = cleaned.replace(/\/+/g, "/");
+  if (cleaned.startsWith("/")) cleaned = cleaned.slice(1);
+  if (cleaned.length > 1 && cleaned.endsWith("/")) cleaned = cleaned.slice(0, -1);
+  if (cleaned === "/" || cleaned === ".") return "";
+  return cleaned;
+}
+function getBaseName(normalizedPath) {
+  const clean = normalizeVaultPath(normalizedPath);
+  const idx = clean.lastIndexOf("/");
+  return idx === -1 ? clean : clean.slice(idx + 1);
+}
+function isConfigOrInternalPath(normalizedPath, configDir) {
+  const clean = normalizeVaultPath(normalizedPath);
+  const cleanConfig = normalizeVaultPath(configDir);
+  if (!cleanConfig) return false;
+  return clean === cleanConfig || clean.startsWith(`${cleanConfig}/`);
+}
+function joinPath(parentPath, name) {
+  return normalizeVaultPath(parentPath ? `${parentPath}/${name}` : name);
+}
+
+function isNativeMime(mimeType) {
+  return typeof mimeType === "string" && mimeType.startsWith(NATIVE_PREFIX) && mimeType !== FOLDER_MIME;
+}
+function nativeInfo(mimeType) {
+  return Object.prototype.hasOwnProperty.call(NATIVE_TYPES, mimeType) ? NATIVE_TYPES[mimeType] : null;
+}
+function infoForExtension(extension) {
+  const ext = String(extension || "").toLowerCase();
+  for (const mime of Object.keys(NATIVE_TYPES)) {
+    if (NATIVE_TYPES[mime].ext === ext) return NATIVE_TYPES[mime];
+  }
+  return null;
+}
+function nativeUrl(info, id) {
+  return `${info.base}${encodeURIComponent(id)}/edit`;
+}
+function urlForNative(mimeType, id) {
+  const info = nativeInfo(mimeType);
+  return info && id ? nativeUrl(info, id) : null;
+}
+
+// Un titre Google peut contenir une barre oblique, interdite dans un nom de fichier du coffre.
+const CONTROL_CHARS = new RegExp("[\\u0000-\\u001f]", "g");
+function sanitizeTitle(title) {
+  let clean = String(title === undefined || title === null ? "" : title)
+    .replace(/[\\/]/g, "-")
+    .replace(CONTROL_CHARS, " ")
+    .trim();
+  if (!clean) clean = "Sans titre";
+  return clean;
+}
+function idFragment(id) {
+  return String(id || "").replace(/[^A-Za-z0-9]/g, "").slice(0, 6) || "x";
+}
+function plainVaultName(title, ext) {
+  return `${sanitizeTitle(title)}.${ext}`;
+}
+// Nom utilisé quand deux fichiers Google du même dossier portent le même titre.
+function disambiguatedVaultName(title, ext, id) {
+  return `${sanitizeTitle(title)} (${idFragment(id)}).${ext}`;
+}
+
+// Contenu factice servi à Obsidian pour un fichier Google : un simple pointeur, jamais envoyé à Drive.
+function stubText(id, mimeType) {
+  return JSON.stringify({
+    "": "Lien vers un fichier Google, géré par le module Liens fichiers Google. Ne pas modifier.",
+    doc_id: id,
+    mime_type: mimeType,
+    url: urlForNative(mimeType, id) || ""
+  });
+}
+function stubBuffer(id, mimeType) {
+  const bytes = new TextEncoder().encode(stubText(id, mimeType));
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+function stubSize(id, mimeType) {
+  return new TextEncoder().encode(stubText(id, mimeType)).byteLength;
+}
+
+function isAllowedGoogleUrl(url) {
+  return typeof url === "string" && /^https:\/\/(docs|drive)\.google\.com\//.test(url);
+}
+// Retrouve l'adresse Google à partir du contenu d'un fichier .gdoc ou .gsheet
+// (le nôtre, ou celui que crée Google Drive pour ordinateur).
+function urlFromStub(text, extension) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (err) {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  if (isAllowedGoogleUrl(data.url)) return data.url;
+  const info = infoForExtension(extension);
+  const id = typeof data.doc_id === "string" ? data.doc_id : null;
+  if (info && id && /^[A-Za-z0-9_-]+$/.test(id)) return nativeUrl(info, id);
+  return null;
+}
+
+// Titre à envoyer à Drive quand un fichier Google est renommé ou déplacé depuis Obsidian.
+// Si le nom dans le coffre n'a pas changé, on renvoie le titre d'origine tel quel :
+// un simple déplacement ne doit jamais modifier un titre.
+function resolveDriveTitle(newVaultName, ext, id, knownTitles) {
+  const suffix = `.${ext}`;
+  for (const title of knownTitles || []) {
+    if (typeof title !== "string") continue;
+    if (plainVaultName(title, ext) === newVaultName || disambiguatedVaultName(title, ext, id) === newVaultName) {
+      return title;
+    }
+  }
+  let base = newVaultName.slice(0, -suffix.length);
+  const idSuffix = ` (${idFragment(id)})`;
+  if (base.endsWith(idSuffix) && base.length > idSuffix.length) {
+    base = base.slice(0, -idSuffix.length);
+  }
+  return base;
+}
+function hasNativeExtension(vaultName, ext) {
+  const suffix = `.${ext}`;
+  return typeof vaultName === "string" && vaultName.endsWith(suffix) && vaultName.length > suffix.length;
+}
+
+function compareByCreation(a, b) {
+  const ta = a.createdTime ? Date.parse(a.createdTime) : 0;
+  const tb = b.createdTime ? Date.parse(b.createdTime) : 0;
+  if (ta !== tb) return ta - tb;
+  return String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0;
+}
+
+// Reprend DriveClient.fetchFullVaultTree de Drive View 0.1.1 : résultat identique pour les fichiers
+// classiques et les dossiers, avec en plus les fichiers Google pris en charge.
+async function buildVaultTree(listChildrenForParents, rootFolderId, configDir) {
+  const entries = [];
+  const natives = new Map();
+  const usedPaths = new Set();
+  const folderIdToPath = new Map();
+  folderIdToPath.set(rootFolderId, "");
+  let currentLevelFolderIds = [rootFolderId];
+  while (currentLevelFolderIds.length > 0) {
+    const children = await listChildrenForParents(currentLevelFolderIds);
+    const nextLevelFolderIds = [];
+    const nativeItems = [];
+    for (const item of children) {
+      if (isNativeMime(item.mimeType)) {
+        if (nativeInfo(item.mimeType)) nativeItems.push(item);
+        continue;
+      }
+      const parentId = item.parents && item.parents.find((pid) => folderIdToPath.has(pid));
+      if (!parentId) continue;
+      const parentPath = folderIdToPath.get(parentId) || "";
+      const entryPath = normalizeVaultPath(parentPath ? `${parentPath}/${item.name}` : item.name);
+      const ctime = item.createdTime ? Date.parse(item.createdTime) : Date.now();
+      const mtime = item.modifiedTime ? Date.parse(item.modifiedTime) : ctime;
+      const isFolder = item.mimeType === FOLDER_MIME;
+      entries.push({
+        path: entryPath,
+        name: item.name,
+        type: isFolder ? "folder" : "file",
+        ctime,
+        mtime,
+        size: isFolder ? 0 : Number(item.size || 0),
+        driveId: item.id,
+        parentId,
+        md5Checksum: item.md5Checksum,
+        mimeType: item.mimeType,
+        dirty: false,
+        contentCached: false
+      });
+      usedPaths.add(entryPath);
+      if (isFolder) {
+        folderIdToPath.set(item.id, entryPath);
+        nextLevelFolderIds.push(item.id);
+      }
+    }
+    // Le plus ancien garde le nom simple : l'ordre ne dépend pas de la réponse de l'API.
+    nativeItems.sort(compareByCreation);
+    for (const item of nativeItems) {
+      const parentId = item.parents && item.parents.find((pid) => folderIdToPath.has(pid));
+      if (!parentId) continue;
+      const parentPath = folderIdToPath.get(parentId) || "";
+      if (isConfigOrInternalPath(parentPath, configDir)) continue;
+      const info = nativeInfo(item.mimeType);
+      let name = plainVaultName(item.name, info.ext);
+      let entryPath = joinPath(parentPath, name);
+      if (usedPaths.has(entryPath)) {
+        name = disambiguatedVaultName(item.name, info.ext, item.id);
+        entryPath = joinPath(parentPath, name);
+        if (usedPaths.has(entryPath)) continue;
+      }
+      usedPaths.add(entryPath);
+      const ctime = item.createdTime ? Date.parse(item.createdTime) : Date.now();
+      const mtime = item.modifiedTime ? Date.parse(item.modifiedTime) : ctime;
+      entries.push({
+        path: entryPath,
+        name,
+        type: "file",
+        ctime,
+        mtime,
+        size: stubSize(item.id, item.mimeType),
+        driveId: item.id,
+        parentId,
+        md5Checksum: undefined,
+        mimeType: item.mimeType,
+        dirty: false,
+        contentCached: false,
+        gflTitle: item.name
+      });
+      natives.set(item.id, { mimeType: item.mimeType, title: item.name, vaultName: name });
+    }
+    currentLevelFolderIds = nextLevelFolderIds;
+  }
+  return { entries, natives };
+}
+
+// Prépare la liste des changements Drive avant que Drive View ne la traite : les fichiers Google
+// pris en charge reçoivent leur nom du coffre, les autres types Google sont écartés.
+function transformChanges(changes, context) {
+  const rootFolderId = context.rootFolderId;
+  const configDir = context.configDir;
+  const byId = new Map();
+  const pathOwner = new Map();
+  for (const entry of context.entries || []) {
+    if (entry.driveId) byId.set(entry.driveId, { path: entry.path, type: entry.type });
+    pathOwner.set(entry.path, entry.driveId || "");
+  }
+  const forget = (fileId) => {
+    const known = byId.get(fileId);
+    if (!known) return;
+    if (pathOwner.get(known.path) === fileId) pathOwner.delete(known.path);
+    byId.delete(fileId);
+  };
+  const out = [];
+  const updates = [];
+  for (const change of changes || []) {
+    try {
+      const file = change && change.file;
+      if (!change || change.removed || !file || file.trashed) {
+        if (change && change.fileId) forget(change.fileId);
+        out.push(change);
+        continue;
+      }
+      const parentId = file.parents && file.parents[0];
+      let parentPath = null;
+      if (parentId === rootFolderId) {
+        parentPath = "";
+      } else if (parentId) {
+        const parent = byId.get(parentId);
+        if (parent && parent.type === "folder") parentPath = parent.path;
+      }
+      const known = byId.get(file.id);
+      if (!isNativeMime(file.mimeType)) {
+        if (parentPath === null) {
+          forget(file.id);
+        } else {
+          const newPath = normalizeVaultPath(parentPath ? `${parentPath}/${file.name}` : file.name);
+          if (known && known.path !== newPath && pathOwner.get(known.path) === file.id) pathOwner.delete(known.path);
+          byId.set(file.id, { path: newPath, type: file.mimeType === FOLDER_MIME ? "folder" : "file" });
+          pathOwner.set(newPath, file.id);
+        }
+        out.push(change);
+        continue;
+      }
+      const info = nativeInfo(file.mimeType);
+      if (parentPath === null) {
+        // Hors du coffre : Drive View retire lui-même l'entrée éventuelle.
+        forget(file.id);
+        out.push(change);
+        continue;
+      }
+      if (!info || isConfigOrInternalPath(parentPath, configDir)) {
+        if (known) out.push({ fileId: change.fileId || file.id, removed: true });
+        forget(file.id);
+        continue;
+      }
+      const plain = plainVaultName(file.name, info.ext);
+      const plainPath = joinPath(parentPath, plain);
+      const alt = disambiguatedVaultName(file.name, info.ext, file.id);
+      const altPath = joinPath(parentPath, alt);
+      let name = plain;
+      let newPath = plainPath;
+      const plainOwner = pathOwner.get(plainPath);
+      if ((known && known.path === altPath) || (plainOwner !== undefined && plainOwner !== file.id)) {
+        name = alt;
+        newPath = altPath;
+        const altOwner = pathOwner.get(altPath);
+        if (altOwner !== undefined && altOwner !== file.id) continue;
+      }
+      if (known && known.path !== newPath && pathOwner.get(known.path) === file.id) pathOwner.delete(known.path);
+      byId.set(file.id, { path: newPath, type: "file" });
+      pathOwner.set(newPath, file.id);
+      const rewritten = Object.assign({}, file, { name, size: String(stubSize(file.id, file.mimeType)) });
+      delete rewritten.md5Checksum;
+      out.push(Object.assign({}, change, { file: rewritten }));
+      updates.push({ id: file.id, mimeType: file.mimeType, title: file.name, vaultName: name });
+    } catch (err) {
+      console.error(LOG, "changement ignoré", err);
+      const file = change && change.file;
+      if (!file || !isNativeMime(file.mimeType)) out.push(change);
+    }
+  }
+  return { changes: out, updates };
+}
+
+// ---------------------------------------------------------------------------
+// Branchement sur Drive View
+// ---------------------------------------------------------------------------
+
+function inspectDriveView(dv) {
+  if (!dv.driveClient || !dv.driveAdapter || !dv.cache || !dv.mounter || !dv.oauth) return "pending";
+  const version = dv.manifest && dv.manifest.version;
+  if (!SUPPORTED_DRIVE_VIEW_VERSIONS.includes(version)) return `version:${version}`;
+  const missing = [];
+  const need = (obj, names, label) => {
+    for (const name of names) {
+      if (typeof obj[name] !== "function") missing.push(`${label}.${name}`);
+    }
+  };
+  need(dv.driveClient, ["fetchFullVaultTree", "listChildrenForParents", "listChanges", "downloadBinary", "downloadText", "uploadFile", "moveOrRename", "deleteFile", "trashFile"], "driveClient");
+  need(dv.driveAdapter, ["writeBinary", "rename", "copy", "shouldUseBaseAdapter", "removeEntryAndDescendantsFromCache"], "driveAdapter");
+  need(dv.cache, ["getEntry", "getAllEntries"], "cache");
+  need(dv.mounter, ["isMounted"], "mounter");
+  need(dv.oauth, ["isAuthenticated"], "oauth");
+  need(dv, ["connectAndMountDriveVault"], "plugin");
+  if (!dv.settings || typeof dv.settings !== "object") missing.push("settings");
+  return missing.length > 0 ? `missing:${missing.join(",")}` : "ok";
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class DriveViewBridge {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.app = plugin.app;
+    this.dv = null;
+    this.installed = [];
+    this.natives = new Map();
+    this.nativeIds = new Map();
+    this.fetchCalls = 0;
+    this.connectsInFlight = 0;
+    this.catchUpDone = false;
+    this.warned = new Set();
+    this.timers = new Set();
+  }
+
+  getDriveView() {
+    const plugins = this.app && this.app.plugins && this.app.plugins.plugins;
+    return (plugins && plugins[DRIVE_VIEW_ID]) || null;
+  }
+
+  warnOnce(key, message) {
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    console.warn(LOG, message);
+    try {
+      new obsidian.Notice(`Liens fichiers Google : ${message}`, 12000);
+    } catch (err) {}
+  }
+
+  tryAttach() {
+    try {
+      const dv = this.getDriveView();
+      if (!dv) {
+        if (this.dv) this.restore();
+        return false;
+      }
+      if (dv === this.dv) return true;
+      if (this.dv) this.restore();
+      const state = inspectDriveView(dv);
+      if (state === "pending") return false;
+      if (state.startsWith("version:")) {
+        this.warnOnce(state, `la version ${state.slice(8)} de Drive View n'a pas été testée. Les fichiers Google ne sont pas affichés.`);
+        return false;
+      }
+      if (state !== "ok") {
+        this.warnOnce(state, "Drive View a changé, les fichiers Google ne sont pas affichés.");
+        console.warn(LOG, state);
+        return false;
+      }
+      this.attach(dv);
+      return true;
+    } catch (err) {
+      console.error(LOG, "branchement impossible", err);
+      return false;
+    }
+  }
+
+  // Remplace une méthode sur l'instance et renvoie la méthode d'origine.
+  install(target, name, wrapper) {
+    const own = Object.prototype.hasOwnProperty.call(target, name);
+    let previous = target[name];
+    if (own && previous && previous.__gfl === true) {
+      // Reste d'un ancien branchement : on repart de la méthode d'origine.
+      delete target[name];
+      previous = target[name];
+    }
+    const hadOwn = Object.prototype.hasOwnProperty.call(target, name);
+    wrapper.__gfl = true;
+    target[name] = wrapper;
+    this.installed.push({ target, name, wrapper, hadOwn, previous });
+    return previous;
+  }
+
+  attach(dv) {
+    const bridge = this;
+    const client = dv.driveClient;
+    const adapter = dv.driveAdapter;
+    const cache = dv.cache;
+    this.installed = [];
+    this.natives = new Map();
+    this.nativeIds = new Map();
+    this.fetchCalls = 0;
+    this.connectsInFlight = 0;
+    this.catchUpDone = false;
+    for (const entry of cache.getAllEntries()) {
+      if (entry.driveId && isNativeMime(entry.mimeType)) this.nativeIds.set(entry.driveId, entry.mimeType);
+    }
+    // Table en mémoire d'abord, puis le cache de Drive View : un id Google n'échappe jamais aux garde-fous.
+    const nativeMimeOf = (fileId) => {
+      if (!fileId) return null;
+      const known = bridge.nativeIds.get(fileId);
+      if (known) return known;
+      for (const entry of cache.getAllEntries()) {
+        if (entry.driveId === fileId && isNativeMime(entry.mimeType)) {
+          bridge.nativeIds.set(fileId, entry.mimeType);
+          return entry.mimeType;
+        }
+      }
+      return null;
+    };
+    const nativeEntryAt = (path) => {
+      const entry = cache.getEntry(normalizeVaultPath(path));
+      return entry && entry.type === "file" && isNativeMime(entry.mimeType) ? entry : null;
+    };
+
+    const origFetch = this.install(client, "fetchFullVaultTree", async function (rootFolderId) {
+      bridge.fetchCalls++;
+      let result;
+      try {
+        result = await buildVaultTree((ids) => client.listChildrenForParents(ids), rootFolderId, bridge.app.vault.configDir);
+      } catch (err) {
+        console.error(LOG, "liste des fichiers Google impossible, retour au comportement de Drive View", err);
+        return origFetch.call(client, rootFolderId);
+      }
+      bridge.natives = result.natives;
+      for (const [id, record] of result.natives) bridge.nativeIds.set(id, record.mimeType);
+      return result.entries;
+    });
+
+    const origListChanges = this.install(client, "listChanges", async function (pageToken) {
+      const response = await origListChanges.call(client, pageToken);
+      const raw = (response && response.changes) || [];
+      try {
+        const transformed = transformChanges(raw, {
+          rootFolderId: dv.settings.rootFolderId,
+          configDir: bridge.app.vault.configDir,
+          entries: cache.getAllEntries()
+        });
+        for (const update of transformed.updates) {
+          bridge.natives.set(update.id, { mimeType: update.mimeType, title: update.title, vaultName: update.vaultName });
+          bridge.nativeIds.set(update.id, update.mimeType);
+        }
+        return Object.assign({}, response, { changes: transformed.changes });
+      } catch (err) {
+        console.error(LOG, "changements Google ignorés", err);
+        const safe = raw.filter((change) => !change || change.removed || !change.file || change.file.trashed || !isNativeMime(change.file.mimeType));
+        return Object.assign({}, response, { changes: safe });
+      }
+    });
+
+    const origDownloadBinary = this.install(client, "downloadBinary", async function (fileId) {
+      const mime = nativeMimeOf(fileId);
+      if (mime) return stubBuffer(fileId, mime);
+      return origDownloadBinary.call(client, fileId);
+    });
+    const origDownloadText = this.install(client, "downloadText", async function (fileId) {
+      const mime = nativeMimeOf(fileId);
+      if (mime) return stubText(fileId, mime);
+      return origDownloadText.call(client, fileId);
+    });
+
+    // Garde-fou principal : aucun envoi de contenu vers un fichier Google.
+    const origUpload = this.install(client, "uploadFile", async function (options) {
+      const mime = options && options.mimeType;
+      if ((typeof mime === "string" && mime.startsWith(NATIVE_PREFIX)) || (options && nativeMimeOf(options.fileId))) {
+        throw new Error("Liens fichiers Google : envoi bloqué, un fichier Google ne peut pas être écrasé depuis Obsidian.");
+      }
+      return origUpload.call(client, options);
+    });
+
+    // Un fichier Google part à la corbeille de Drive, jamais en suppression définitive.
+    const origDelete = this.install(client, "deleteFile", async function (fileId) {
+      if (nativeMimeOf(fileId)) return client.trashFile(fileId);
+      return origDelete.call(client, fileId);
+    });
+
+    const origMove = this.install(client, "moveOrRename", async function (fileId, newName, oldParentId, newParentId) {
+      const mime = nativeMimeOf(fileId);
+      if (!mime) return origMove.call(client, fileId, newName, oldParentId, newParentId);
+      const info = nativeInfo(mime);
+      if (!info || !hasNativeExtension(newName, info.ext)) {
+        throw new Error("Liens fichiers Google : renommage refusé pour ce fichier Google.");
+      }
+      const record = bridge.natives.get(fileId);
+      let entryTitle;
+      for (const entry of cache.getAllEntries()) {
+        if (entry.driveId === fileId) {
+          entryTitle = entry.gflTitle;
+          break;
+        }
+      }
+      const title = resolveDriveTitle(newName, info.ext, fileId, [record && record.title, entryTitle]);
+      const meta = await origMove.call(client, fileId, title, oldParentId, newParentId);
+      bridge.natives.set(fileId, { mimeType: mime, title, vaultName: newName });
+      return meta;
+    });
+
+    const origWriteBinary = this.install(adapter, "writeBinary", async function (normalizedPath, data, options) {
+      if (!adapter.shouldUseBaseAdapter(normalizedPath) && nativeEntryAt(normalizedPath)) {
+        throw new Error("Ce fichier est un lien vers un fichier Google : il se modifie dans Google, pas dans Obsidian.");
+      }
+      return origWriteBinary.call(adapter, normalizedPath, data, options);
+    });
+
+    const origRename = this.install(adapter, "rename", async function (normalizedPath, normalizedNewPath) {
+      if (!adapter.shouldUseBaseAdapter(normalizedPath)) {
+        const entry = nativeEntryAt(normalizedPath);
+        if (entry) {
+          const info = nativeInfo(entry.mimeType);
+          if (!info) throw new Error("Ce type de fichier Google ne peut pas être renommé depuis Obsidian.");
+          if (adapter.shouldUseBaseAdapter(normalizedNewPath)) {
+            throw new Error("Un fichier Google ne peut pas être déplacé dans le dossier de configuration d'Obsidian.");
+          }
+          if (!hasNativeExtension(getBaseName(normalizedNewPath), info.ext)) {
+            throw new Error(`Garde l'extension .${info.ext} à la fin du nom : elle indique à Obsidian que c'est un fichier Google.`);
+          }
+        }
+      }
+      return origRename.call(adapter, normalizedPath, normalizedNewPath);
+    });
+
+    const origCopy = this.install(adapter, "copy", async function (normalizedPath, normalizedNewPath) {
+      if (!adapter.shouldUseBaseAdapter(normalizedPath) && nativeEntryAt(normalizedPath)) {
+        throw new Error("Un fichier Google se duplique dans Google Drive, pas dans Obsidian.");
+      }
+      return origCopy.call(adapter, normalizedPath, normalizedNewPath);
+    });
+
+    const origConnect = this.install(dv, "connectAndMountDriveVault", async function () {
+      bridge.connectsInFlight++;
+      try {
+        return await origConnect.apply(dv, arguments);
+      } finally {
+        bridge.connectsInFlight--;
+      }
+    });
+
+    this.dv = dv;
+    console.log(LOG, `branché sur Drive View ${dv.manifest.version}`);
+    this.scheduleCatchUp(dv, 4000);
+  }
+
+  scheduleCatchUp(dv, delayMs) {
+    const id = setTimeout(() => {
+      this.timers.delete(id);
+      this.catchUpIfNeeded(dv).catch((err) => console.error(LOG, "rattrapage impossible", err));
+    }, delayMs);
+    this.timers.add(id);
+  }
+
+  // Si Drive View avait déjà listé le dossier avant le branchement, on relance une synchronisation
+  // complète pour faire apparaître les fichiers Google.
+  async catchUpIfNeeded(dv, options) {
+    const pollMs = (options && options.pollMs) || 500;
+    const maxWaitMs = (options && options.maxWaitMs) || 180000;
+    const busy = () => dv.currentSyncState === "indexing" || dv.isPolling === true || this.connectsInFlight > 0;
+    const started = Date.now();
+    for (;;) {
+      if (this.dv !== dv || this.catchUpDone) return false;
+      while (busy()) {
+        if (Date.now() - started > maxWaitMs) return false;
+        await sleep(pollMs);
+        if (this.dv !== dv) return false;
+      }
+      await sleep(pollMs);
+      if (!busy()) break;
+    }
+    if (this.dv !== dv || this.catchUpDone) return false;
+    if (this.fetchCalls > 0) return false;
+    if (!dv.mounter.isMounted()) return false;
+    if (!dv.oauth.isAuthenticated() || !dv.settings.rootFolderId) return false;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+    this.catchUpDone = true;
+    dv.isPolling = true;
+    try {
+      await dv.connectAndMountDriveVault();
+    } finally {
+      dv.isPolling = false;
+    }
+    return true;
+  }
+
+  restore() {
+    for (const item of this.installed.slice().reverse()) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(item.target, item.name) && item.target[item.name] === item.wrapper) {
+          if (item.hadOwn) item.target[item.name] = item.previous;
+          else delete item.target[item.name];
+        }
+      } catch (err) {
+        console.error(LOG, err);
+      }
+    }
+    this.installed = [];
+    this.dv = null;
+  }
+
+  // À la désactivation : on retire d'abord les fichiers Google du coffre (les garde-fous sont encore
+  // actifs), puis on rend à Drive View ses méthodes d'origine. Rien n'est supprimé dans Drive.
+  async detach() {
+    for (const id of this.timers) clearTimeout(id);
+    this.timers.clear();
+    const dv = this.dv;
+    if (!dv) return;
+    try {
+      const natives = dv.cache.getAllEntries().filter((entry) => entry.type === "file" && isNativeMime(entry.mimeType));
+      for (const entry of natives) {
+        try {
+          await dv.driveAdapter.removeEntryAndDescendantsFromCache(entry.path, true);
+        } catch (err) {
+          console.error(LOG, err);
+        }
+      }
+    } finally {
+      this.restore();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vue affichée quand un fichier Google est ouvert dans un onglet (lien, recherche, etc.)
+// ---------------------------------------------------------------------------
+
+class GoogleFileView extends obsidian.FileView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.restored = false;
+    this.openedFor = null;
+  }
+  getViewType() {
+    return VIEW_TYPE;
+  }
+  getDisplayText() {
+    return this.file ? this.file.basename : "Fichier Google";
+  }
+  getIcon() {
+    const info = this.file ? infoForExtension(this.file.extension) : null;
+    return info ? info.icon : "external-link";
+  }
+  canAcceptExtension(extension) {
+    return EXTENSIONS.includes(String(extension || "").toLowerCase());
+  }
+  // Un onglet restauré (redémarrage, retour arrière) ne rouvre pas le navigateur tout seul.
+  async setState(state, result) {
+    this.restored = !!(state && state.gflOpened);
+    return super.setState(state, result);
+  }
+  getState() {
+    const state = super.getState() || {};
+    if (this.file && this.openedFor === this.file.path) state.gflOpened = true;
+    return state;
+  }
+  async onLoadFile(file) {
+    const auto = !this.restored;
+    this.restored = false;
+    this.openedFor = file.path;
+    let url = this.plugin.resolveUrlForPath(file.path);
+    if (url && auto) this.openExternal(url);
+    this.render(file, url);
+    if (!url) {
+      try {
+        url = urlFromStub(await this.app.vault.read(file), file.extension);
+      } catch (err) {
+        url = null;
+      }
+      if (this.file !== file) return;
+      if (url && auto) this.openExternal(url);
+      this.render(file, url);
+    }
+  }
+  async onUnloadFile(file) {
+    this.contentEl.empty();
+  }
+  openExternal(url) {
+    try {
+      if (isAllowedGoogleUrl(url)) window.open(url, "_blank");
+    } catch (err) {
+      console.error(LOG, err);
+    }
+  }
+  render(file, url) {
+    const info = infoForExtension(file.extension);
+    const label = info ? info.label : "Google";
+    const root = this.contentEl;
+    root.empty();
+    const box = root.createDiv({ cls: "google-file-link-view" });
+    box.setAttr("style", "max-width: 460px; margin: 12vh auto 0; padding: 24px; text-align: center;");
+    const iconEl = box.createDiv();
+    iconEl.setAttr("style", "display: flex; justify-content: center; margin-bottom: 12px; --icon-size: 40px;");
+    try {
+      obsidian.setIcon(iconEl, info ? info.icon : "external-link");
+    } catch (err) {}
+    box.createEl("h3", { text: file.basename });
+    box.createEl("p", { text: `Fichier ${label}. Son contenu s'ouvre et se modifie dans Google.` });
+    if (url) {
+      const button = box.createEl("button", { text: `Ouvrir dans ${label}`, cls: "mod-cta" });
+      button.addEventListener("click", () => this.openExternal(url));
+    } else {
+      box.createEl("p", { text: "Adresse Google introuvable pour ce fichier." });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Le module
+// ---------------------------------------------------------------------------
+
+class GoogleFilesLinksPlugin extends obsidian.Plugin {
+  async onload() {
+    this.bridge = new DriveViewBridge(this);
+    this.registerView(VIEW_TYPE, (leaf) => new GoogleFileView(leaf, this));
+    for (const ext of EXTENSIONS) {
+      try {
+        this.registerExtensions([ext], VIEW_TYPE);
+      } catch (err) {
+        console.warn(LOG, `l'extension .${ext} est déjà gérée par un autre module`, err);
+      }
+    }
+    if (typeof document !== "undefined") {
+      // Phase de capture : un clic simple dans l'explorateur ouvre directement Google, sans onglet.
+      this.registerDomEvent(document, "click", (evt) => this.onDocumentClick(evt), true);
+    }
+    this.bridge.tryAttach();
+    this.app.workspace.onLayoutReady(() => {
+      this.bridge.tryAttach();
+    });
+    this.registerInterval(window.setInterval(() => {
+      this.bridge.tryAttach();
+    }, 5000));
+  }
+
+  onunload() {
+    if (this.bridge) {
+      this.bridge.detach().catch((err) => console.error(LOG, err));
+    }
+  }
+
+  // Adresse Google d'un fichier du coffre, d'après le cache de Drive View (réponse immédiate).
+  resolveUrlForPath(path) {
+    try {
+      const dv = this.bridge && this.bridge.dv;
+      if (!dv) return null;
+      const entry = dv.cache.getEntry(normalizeVaultPath(path));
+      if (!entry || entry.type !== "file" || !entry.driveId) return null;
+      return urlForNative(entry.mimeType, entry.driveId);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  onDocumentClick(evt) {
+    try {
+      if (!evt || evt.defaultPrevented || evt.button !== 0) return;
+      if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
+      const target = evt.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.isContentEditable || target.closest("input, textarea, [contenteditable='true']")) return;
+      const titleEl = target.closest(".nav-file-title");
+      if (!titleEl) return;
+      if (titleEl.classList && titleEl.classList.contains("is-being-renamed")) return;
+      const path = titleEl.getAttribute("data-path");
+      if (!path) return;
+      const url = this.resolveUrlForPath(path);
+      if (!url) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      window.open(url, "_blank");
+    } catch (err) {
+      console.error(LOG, err);
+    }
+  }
+}
+
+module.exports = GoogleFilesLinksPlugin;
+module.exports.default = GoogleFilesLinksPlugin;
+module.exports.__internals = {
+  SUPPORTED_DRIVE_VIEW_VERSIONS,
+  VIEW_TYPE,
+  EXTENSIONS,
+  NATIVE_TYPES,
+  normalizeVaultPath,
+  getBaseName,
+  isConfigOrInternalPath,
+  isNativeMime,
+  nativeInfo,
+  infoForExtension,
+  urlForNative,
+  sanitizeTitle,
+  idFragment,
+  plainVaultName,
+  disambiguatedVaultName,
+  stubText,
+  stubBuffer,
+  stubSize,
+  isAllowedGoogleUrl,
+  urlFromStub,
+  resolveDriveTitle,
+  hasNativeExtension,
+  buildVaultTree,
+  transformChanges,
+  inspectDriveView,
+  DriveViewBridge,
+  GoogleFileView
+};
