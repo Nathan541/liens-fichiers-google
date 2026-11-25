@@ -63,6 +63,10 @@ class Component {
   constructor() {
     this._intervals = [];
     this._domEvents = [];
+    this._events = [];
+  }
+  registerEvent(ref) {
+    this._events.push(ref);
   }
   registerInterval(id) {
     this._intervals.push(id);
@@ -116,6 +120,8 @@ class Plugin extends Component {
     this._intervals = [];
     for (const d of this._domEvents) d.el.removeEventListener(d.type, d.callback, d.options);
     this._domEvents = [];
+    for (const ref of this._events) ref.off();
+    this._events = [];
     const registry = this.app.__extensions || {};
     for (const ext of Object.keys(this._extensions)) delete registry[ext];
     return res;
@@ -196,6 +202,48 @@ class FileView extends ItemView {
 }
 class MarkdownView extends FileView {}
 
+class MenuItem {
+  constructor() {
+    this.title = "";
+    this.icon = null;
+    this.section = null;
+    this.handler = null;
+  }
+  setTitle(t) {
+    this.title = t;
+    return this;
+  }
+  setIcon(i) {
+    this.icon = i;
+    return this;
+  }
+  setSection(s) {
+    this.section = s;
+    return this;
+  }
+  onClick(fn) {
+    this.handler = fn;
+    return this;
+  }
+  click() {
+    if (this.handler) this.handler({});
+  }
+}
+class Menu {
+  constructor() {
+    this.items = [];
+  }
+  addItem(cb) {
+    const item = new MenuItem();
+    cb(item);
+    this.items.push(item);
+    return this;
+  }
+  find(title) {
+    return this.items.find((i) => i.title === title) || null;
+  }
+}
+
 const Platform = { isDesktopApp: false, isMobile: false };
 
 function setIcon() {}
@@ -219,6 +267,8 @@ module.exports = {
   ItemView,
   FileView,
   MarkdownView,
+  Menu,
+  MenuItem,
   Platform,
   setIcon
 };

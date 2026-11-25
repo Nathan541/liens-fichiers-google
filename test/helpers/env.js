@@ -133,6 +133,15 @@ function createApp() {
     },
     workspace: {
       layoutReady: false,
+      handlers: {},
+      on(name, cb) {
+        const list = (this.handlers[name] = this.handlers[name] || []);
+        list.push(cb);
+        return { off: () => list.splice(list.indexOf(cb), 1) };
+      },
+      trigger(name, ...args) {
+        for (const cb of (this.handlers[name] || []).slice()) cb(...args);
+      },
       onLayoutReady(cb) {
         if (this.layoutReady) {
           layoutCallbacks.push(Promise.resolve().then(cb));

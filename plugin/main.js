@@ -140,6 +140,16 @@ function urlFromStub(text, extension) {
   return null;
 }
 
+// Adresse Google Drive d'une entrée du cache de Drive View : l'éditeur Google pour un fichier Google,
+// la page du fichier dans Drive pour les autres. Null si le fichier n'est pas encore dans Drive.
+function driveUrlForEntry(entry) {
+  if (!entry || entry.type !== "file" || typeof entry.driveId !== "string") return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(entry.driveId)) return null;
+  const native = urlForNative(entry.mimeType, entry.driveId);
+  if (native) return native;
+  return `https://drive.google.com/file/d/${entry.driveId}/view`;
+}
+
 // Titre à envoyer à Drive quand un fichier Google est renommé ou déplacé depuis Obsidian.
 // Si le nom dans le coffre n'a pas changé, on renvoie le titre d'origine tel quel :
 // un simple déplacement ne doit jamais modifier un titre.
@@ -789,6 +799,8 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
     this.app.workspace.onLayoutReady(() => {
       this.bridge.tryAttach();
     });
+    // Même événement pour l'appui long dans l'explorateur et le menu des trois points d'un fichier ouvert.
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => this.onFileMenu(menu, file)));
     this.registerInterval(window.setInterval(() => {
       this.bridge.tryAttach();
     }, 5000));
@@ -810,6 +822,40 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
       return urlForNative(entry.mimeType, entry.driveId);
     } catch (err) {
       return null;
+    }
+  }
+
+  driveUrlForPath(path) {
+    try {
+      const dv = this.bridge && this.bridge.dv;
+      if (!dv) return null;
+      return driveUrlForEntry(dv.cache.getEntry(normalizeVaultPath(path)));
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Option « Ouvrir dans Google Drive » pour tout fichier du coffre monté par Drive View.
+  onFileMenu(menu, file) {
+    try {
+      if (!menu || !(file instanceof obsidian.TFile)) return;
+      if (!this.bridge || !this.bridge.dv) return;
+      if (isConfigOrInternalPath(file.path, this.app.vault.configDir)) return;
+      menu.addItem((item) => {
+        item.setTitle("Ouvrir dans Google Drive").setIcon("external-link");
+        if (typeof item.setSection === "function") item.setSection("open");
+        // Ouverture synchrone dans le gestionnaire du toucher : seule façon fiable sur iOS.
+        item.onClick(() => {
+          const url = this.driveUrlForPath(file.path);
+          if (!url) {
+            new obsidian.Notice("Ce fichier n'est pas encore dans Google Drive. Réessaie après la synchronisation.");
+            return;
+          }
+          window.open(url, "_blank");
+        });
+      });
+    } catch (err) {
+      console.error(LOG, err);
     }
   }
 
@@ -859,6 +905,7 @@ module.exports.__internals = {
   stubSize,
   isAllowedGoogleUrl,
   urlFromStub,
+  driveUrlForEntry,
   resolveDriveTitle,
   hasNativeExtension,
   buildVaultTree,
