@@ -769,6 +769,94 @@ class DriveViewBridge {
 // Vue affichée quand un fichier Google est ouvert dans un onglet (lien, recherche, etc.)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Mode « Google Drive pour ordinateur » (sans Drive View)
+// Le coffre est ouvert directement dans le dossier Google Drive du Mac. Les identifiants Drive
+// sont lus dans les attributs étendus que Google Drive pour ordinateur pose sur chaque fichier.
+// ---------------------------------------------------------------------------
+
+const DRIVEFS_ID_ATTR = "com.google.drivefs.item-id#S";
+const CREATE_URLS = {
+  "application/vnd.google-apps.document": "https://docs.google.com/document/create",
+  "application/vnd.google-apps.spreadsheet": "https://docs.google.com/spreadsheets/create",
+  "application/vnd.google-apps.presentation": "https://docs.google.com/presentation/create"
+};
+function isDriveId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{10,}$/.test(id);
+}
+function createUrl(mimeType, folderId, title) {
+  const base = CREATE_URLS[mimeType];
+  if (!base || !isDriveId(folderId)) return null;
+  const params = `usp=drive_web&folder=${encodeURIComponent(folderId)}`;
+  const t = String(title === undefined || title === null ? "" : title).trim();
+  return `${base}?${params}${t ? `&title=${encodeURIComponent(t)}` : ""}`;
+}
+
+class LocalDrive {
+  constructor(plugin) {
+    this.plugin = plugin;
+  }
+  // Actif seulement sur ordinateur, quand Drive View n'est pas branché et que le coffre est
+  // dans le dossier de Google Drive pour ordinateur.
+  isActive() {
+    try {
+      if (!obsidian.Platform.isDesktopApp) return false;
+      if (this.plugin.bridge && this.plugin.bridge.dv) return false;
+      const adapter = this.plugin.app.vault.adapter;
+      if (!adapter || typeof adapter.getBasePath !== "function") return false;
+      const base = String(adapter.getBasePath());
+      return base.includes("/CloudStorage/GoogleDrive-") || base.startsWith("/Volumes/GoogleDrive");
+    } catch (err) {
+      return false;
+    }
+  }
+  fullPath(path) {
+    const adapter = this.plugin.app.vault.adapter;
+    const p = normalizeVaultPath(path);
+    return p ? adapter.getFullPath(p) : adapter.getBasePath();
+  }
+  itemId(path) {
+    const full = this.fullPath(path);
+    return new Promise((resolve, reject) => {
+      let cp;
+      try {
+        cp = require("child_process");
+      } catch (err) {
+        reject(new Error("Lecture de l'identifiant Google Drive impossible sur cet appareil."));
+        return;
+      }
+      cp.execFile("/usr/bin/xattr", ["-p", DRIVEFS_ID_ATTR, full], { timeout: 5000 }, (err, stdout) => {
+        const id = String(stdout || "").trim();
+        if (err || !isDriveId(id)) {
+          reject(new Error("Ce fichier n'est pas encore dans Google Drive. Réessaie après la synchronisation."));
+          return;
+        }
+        resolve(id);
+      });
+    });
+  }
+  async urlForFile(file) {
+    if (EXTENSIONS.includes(String(file.extension || "").toLowerCase())) {
+      const url = urlFromStub(await this.plugin.app.vault.read(file), file.extension);
+      if (url) return url;
+    }
+    const id = await this.itemId(file.path);
+    return `https://drive.google.com/file/d/${id}/view`;
+  }
+  async create(mimeType, folderPath, title) {
+    const info = nativeInfo(mimeType);
+    if (!info || !CREATE_URLS[mimeType]) throw new Error("Ce type de fichier Google ne peut pas être créé ici.");
+    const folder = normalizeVaultPath(folderPath);
+    if (isConfigOrInternalPath(folder, this.plugin.app.vault.configDir)) {
+      throw new Error("Un fichier Google ne peut pas être créé dans le dossier de configuration d'Obsidian.");
+    }
+    const folderId = await this.itemId(folder);
+    const url = createUrl(mimeType, folderId, title);
+    if (!url) throw new Error("Adresse de création Google introuvable.");
+    return { local: true, url, path: folder || "racine du coffre", label: info.label };
+  }
+}
+
 class GoogleFileView extends obsidian.FileView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -878,7 +966,7 @@ class CreateGoogleFileModal extends obsidian.Modal {
       create.disabled = true;
       status.setText("Création dans Google Drive…");
       try {
-        const result = await this.plugin.bridge.createNative(this.mimeType, this.folderPath, input.value);
+        const result = await this.plugin.createGoogleFile(this.mimeType, this.folderPath, input.value);
         this.showDone(result);
       } catch (err) {
         status.setText(err && err.message ? err.message : String(err));
@@ -901,7 +989,7 @@ class CreateGoogleFileModal extends obsidian.Modal {
     // Sur ordinateur, ouverture directe. Sur iPhone, l'ouverture doit venir d'un toucher : bouton.
     if (!obsidian.Platform.isMobile) {
       window.open(result.url, "_blank");
-      new obsidian.Notice(`${result.label} créé : ${result.path}`);
+      new obsidian.Notice(result.local ? `${result.label} créé dans Google. Il apparaîtra dans « ${result.path} » après la synchronisation de Google Drive.` : `${result.label} créé : ${result.path}`);
       this.close();
       return;
     }
@@ -929,6 +1017,7 @@ class CreateGoogleFileModal extends obsidian.Modal {
 class GoogleFilesLinksPlugin extends obsidian.Plugin {
   async onload() {
     this.bridge = new DriveViewBridge(this);
+    this.local = new LocalDrive(this);
     this.registerView(VIEW_TYPE, (leaf) => new GoogleFileView(leaf, this));
     for (const ext of EXTENSIONS) {
       try {
@@ -997,8 +1086,19 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
     return parent === "/" ? "" : parent;
   }
 
+  // Création : par Drive View s'il est branché, sinon par Google Drive pour ordinateur.
+  createGoogleFile(mimeType, folderPath, title) {
+    if (this.bridge && this.bridge.dv) return this.bridge.createNative(mimeType, folderPath, title);
+    if (this.local.isActive()) return this.local.create(mimeType, folderPath, title);
+    return Promise.reject(new Error("Drive View n'est pas branché et le coffre n'est pas dans Google Drive pour ordinateur."));
+  }
+
+  canUseGoogle() {
+    return !!(this.bridge && this.bridge.dv) || this.local.isActive();
+  }
+
   openCreateModal(mimeType, folderPath) {
-    if (!this.bridge || !this.bridge.dv) {
+    if (!this.canUseGoogle()) {
       new obsidian.Notice("Liens fichiers Google : Drive View n'est pas encore prêt.");
       return null;
     }
@@ -1011,7 +1111,7 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
     try {
       // Dossier : créer un Google Docs, Sheets ou Slides dedans.
       if (menu && file instanceof obsidian.TFolder) {
-        if (!this.bridge || !this.bridge.dv) return;
+        if (!this.canUseGoogle()) return;
         if (isConfigOrInternalPath(file.path, this.app.vault.configDir)) return;
         for (const [mime, icon] of CREATABLE) {
           const info = nativeInfo(mime);
@@ -1024,8 +1124,21 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
         return;
       }
       if (!menu || !(file instanceof obsidian.TFile)) return;
-      if (!this.bridge || !this.bridge.dv) return;
       if (isConfigOrInternalPath(file.path, this.app.vault.configDir)) return;
+      if (!(this.bridge && this.bridge.dv)) {
+        if (!this.local.isActive()) return;
+        menu.addItem((item) => {
+          item.setTitle("Ouvrir dans Google Drive").setIcon("external-link");
+          if (typeof item.setSection === "function") item.setSection("open");
+          item.onClick(() => {
+            this.local
+              .urlForFile(file)
+              .then((url) => window.open(url, "_blank"))
+              .catch((err) => new obsidian.Notice(err && err.message ? err.message : String(err)));
+          });
+        });
+        return;
+      }
       menu.addItem((item) => {
         item.setTitle("Ouvrir dans Google Drive").setIcon("external-link");
         if (typeof item.setSection === "function") item.setSection("open");
@@ -1056,7 +1169,22 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
       if (titleEl.classList && titleEl.classList.contains("is-being-renamed")) return;
       const path = titleEl.getAttribute("data-path");
       if (!path) return;
-      const url = this.resolveUrlForPath(path);
+      let url = this.resolveUrlForPath(path);
+      if (!url && this.local.isActive()) {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (!(file instanceof obsidian.TFile) || !EXTENSIONS.includes(String(file.extension || "").toLowerCase())) return;
+        evt.preventDefault();
+        evt.stopPropagation();
+        this.app.vault
+          .read(file)
+          .then((text) => {
+            const u = urlFromStub(text, file.extension);
+            if (u) window.open(u, "_blank");
+            else new obsidian.Notice("Adresse Google introuvable pour ce fichier.");
+          })
+          .catch((err) => console.error(LOG, err));
+        return;
+      }
       if (!url) return;
       evt.preventDefault();
       evt.stopPropagation();
@@ -1099,5 +1227,8 @@ module.exports.__internals = {
   DriveViewBridge,
   GoogleFileView,
   CreateGoogleFileModal,
-  CREATABLE
+  CREATABLE,
+  createUrl,
+  isDriveId,
+  LocalDrive
 };
