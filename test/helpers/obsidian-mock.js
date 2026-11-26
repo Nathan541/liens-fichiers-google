@@ -19,6 +19,8 @@ class FakeEl {
     this.text = "";
     this.cls = "";
     this.listeners = {};
+    this.style = {};
+    this.disabled = false;
   }
   empty() {
     this.children = [];
@@ -45,6 +47,14 @@ class FakeEl {
   }
   click() {
     for (const fn of this.listeners.click || []) fn({});
+  }
+  focus() {}
+  select() {}
+  get value() {
+    return this._value === undefined ? "" : this._value;
+  }
+  set value(v) {
+    this._value = String(v);
   }
   find(predicate) {
     for (const child of this.children) {
@@ -99,7 +109,9 @@ class Plugin extends Component {
   addRibbonIcon() {
     return new FakeEl("div");
   }
-  addCommand() {}
+  addCommand(cmd) {
+    (this._commands = this._commands || []).push(cmd);
+  }
   addSettingTab() {}
   registerObsidianProtocolHandler() {}
   registerView(type, factory) {
@@ -137,9 +149,18 @@ class PluginSettingTab {
 class Modal {
   constructor(app) {
     this.app = app;
+    this.contentEl = new FakeEl("div");
+    this.titleEl = new FakeEl("div");
+    this.isOpen = false;
   }
-  open() {}
-  close() {}
+  open() {
+    this.isOpen = true;
+    if (this.onOpen) this.onOpen();
+  }
+  close() {
+    this.isOpen = false;
+    if (this.onClose) this.onClose();
+  }
 }
 class Setting {
   constructor() {}

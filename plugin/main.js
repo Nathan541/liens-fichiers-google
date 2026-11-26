@@ -31,6 +31,14 @@ const NATIVE_TYPES = {
   "application/vnd.google-apps.drawing": { ext: "gdraw", label: "Google Drawings", icon: "pencil", base: "https://docs.google.com/drawings/d/" }
 };
 const EXTENSIONS = Object.keys(NATIVE_TYPES).map((mime) => NATIVE_TYPES[mime].ext);
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_FILE_FIELDS = "id,name,mimeType,parents,createdTime,modifiedTime,size,md5Checksum,trashed";
+// Types que l'on peut créer depuis Obsidian, dans l'ordre des menus.
+const CREATABLE = [
+  ["application/vnd.google-apps.document", "file-text"],
+  ["application/vnd.google-apps.spreadsheet", "table"],
+  ["application/vnd.google-apps.presentation", "presentation"]
+];
 
 // ---------------------------------------------------------------------------
 // Fonctions pures (testables hors d'Obsidian)
@@ -669,6 +677,72 @@ class DriveViewBridge {
     this.dv = null;
   }
 
+  // Crée un fichier Google vide dans Drive (aucun contenu envoyé), puis l'ajoute aussitôt au coffre.
+  async createNative(mimeType, folderPath, title) {
+    const dv = this.dv;
+    if (!dv) throw new Error("Drive View n'est pas branché : impossible de créer le fichier.");
+    const info = nativeInfo(mimeType);
+    if (!info || !CREATABLE.some((c) => c[0] === mimeType)) throw new Error("Ce type de fichier Google ne peut pas être créé ici.");
+    if (typeof dv.driveClient.authorizedRequest !== "function") throw new Error("Cette version de Drive View ne permet pas la création.");
+    const folder = normalizeVaultPath(folderPath);
+    if (isConfigOrInternalPath(folder, this.app.vault.configDir)) {
+      throw new Error("Un fichier Google ne peut pas être créé dans le dossier de configuration d'Obsidian.");
+    }
+    let parentId;
+    if (!folder) {
+      parentId = dv.settings.rootFolderId;
+    } else {
+      const parent = dv.cache.getEntry(folder);
+      if (!parent || parent.type !== "folder" || !parent.driveId) {
+        throw new Error("Ce dossier n'est pas encore dans Google Drive. Réessaie après la synchronisation.");
+      }
+      parentId = parent.driveId;
+    }
+    if (!parentId) throw new Error("Dossier Google Drive du coffre introuvable.");
+    const cleanTitle = String(title === undefined || title === null ? "" : title).trim() || "Sans titre";
+    const res = await dv.driveClient.authorizedRequest({
+      url: `${DRIVE_API}/files?fields=${DRIVE_FILE_FIELDS}`,
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=UTF-8" },
+      body: JSON.stringify({ name: cleanTitle, mimeType, parents: [parentId] })
+    });
+    const meta = res && res.json;
+    if (!meta || !meta.id) throw new Error("Réponse inattendue de Google Drive.");
+    const driveTitle = typeof meta.name === "string" ? meta.name : cleanTitle;
+    let name = plainVaultName(driveTitle, info.ext);
+    let path = joinPath(folder, name);
+    if (dv.cache.getEntry(path)) {
+      name = disambiguatedVaultName(driveTitle, info.ext, meta.id);
+      path = joinPath(folder, name);
+    }
+    const ctime = meta.createdTime ? Date.parse(meta.createdTime) : Date.now();
+    const mtime = meta.modifiedTime ? Date.parse(meta.modifiedTime) : ctime;
+    this.natives.set(meta.id, { mimeType, title: driveTitle, vaultName: name });
+    this.nativeIds.set(meta.id, mimeType);
+    if (!dv.cache.getEntry(path)) {
+      const entry = {
+        path,
+        name,
+        type: "file",
+        ctime,
+        mtime,
+        size: stubSize(meta.id, mimeType),
+        driveId: meta.id,
+        parentId,
+        md5Checksum: undefined,
+        mimeType,
+        dirty: false,
+        contentCached: false,
+        gflTitle: driveTitle
+      };
+      await dv.cache.setEntry(entry);
+      if (dv.mounter && typeof dv.mounter.applyVaultRawEvent === "function") {
+        dv.mounter.applyVaultRawEvent({ type: "file-created", path, stat: { ctime, mtime, size: entry.size } });
+      }
+    }
+    return { id: meta.id, path, url: nativeUrl(info, meta.id), label: info.label };
+  }
+
   // À la désactivation : on retire d'abord les fichiers Google du coffre (les garde-fous sont encore
   // actifs), puis on rend à Drive View ses méthodes d'origine. Rien n'est supprimé dans Drive.
   async detach() {
@@ -777,6 +851,78 @@ class GoogleFileView extends obsidian.FileView {
 }
 
 // ---------------------------------------------------------------------------
+// Fenêtre « Nouveau Google Docs / Sheets / Slides »
+// ---------------------------------------------------------------------------
+
+class CreateGoogleFileModal extends obsidian.Modal {
+  constructor(app, plugin, mimeType, folderPath) {
+    super(app);
+    this.plugin = plugin;
+    this.mimeType = mimeType;
+    this.folderPath = normalizeVaultPath(folderPath);
+  }
+  onOpen() {
+    const info = nativeInfo(this.mimeType);
+    const el = this.contentEl;
+    el.empty();
+    this.titleEl.setText(`Nouveau ${info.label}`);
+    el.createEl("p", { text: this.folderPath ? `Dans « ${this.folderPath} »` : "À la racine du coffre", cls: "setting-item-description" });
+    const input = el.createEl("input", { type: "text" });
+    input.value = "Sans titre";
+    input.style.width = "100%";
+    const status = el.createEl("p", { cls: "setting-item-description" });
+    const buttons = el.createDiv({ cls: "modal-button-container" });
+    const create = buttons.createEl("button", { text: "Créer", cls: "mod-cta" });
+    const submit = async () => {
+      if (create.disabled) return;
+      create.disabled = true;
+      status.setText("Création dans Google Drive…");
+      try {
+        const result = await this.plugin.bridge.createNative(this.mimeType, this.folderPath, input.value);
+        this.showDone(result);
+      } catch (err) {
+        status.setText(err && err.message ? err.message : String(err));
+        create.disabled = false;
+      }
+    };
+    create.addEventListener("click", submit);
+    input.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        submit();
+      }
+    });
+    window.setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 0);
+  }
+  showDone(result) {
+    // Sur ordinateur, ouverture directe. Sur iPhone, l'ouverture doit venir d'un toucher : bouton.
+    if (!obsidian.Platform.isMobile) {
+      window.open(result.url, "_blank");
+      new obsidian.Notice(`${result.label} créé : ${result.path}`);
+      this.close();
+      return;
+    }
+    const el = this.contentEl;
+    el.empty();
+    el.createEl("p", { text: `Créé : ${result.path}` });
+    const buttons = el.createDiv({ cls: "modal-button-container" });
+    const open = buttons.createEl("button", { text: `Ouvrir dans ${result.label}`, cls: "mod-cta" });
+    open.addEventListener("click", () => {
+      window.open(result.url, "_blank");
+      this.close();
+    });
+    const later = buttons.createEl("button", { text: "Plus tard" });
+    later.addEventListener("click", () => this.close());
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Le module
 // ---------------------------------------------------------------------------
 
@@ -801,6 +947,15 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
     });
     // Même événement pour l'appui long dans l'explorateur et le menu des trois points d'un fichier ouvert.
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => this.onFileMenu(menu, file)));
+    // Commandes : créer dans le dossier de la note ouverte (ou à la racine).
+    for (const [mime] of CREATABLE) {
+      const info = nativeInfo(mime);
+      this.addCommand({
+        id: `nouveau-${info.ext}`,
+        name: `Nouveau ${info.label}`,
+        callback: () => this.openCreateModal(mime, this.activeFolderPath())
+      });
+    }
     this.registerInterval(window.setInterval(() => {
       this.bridge.tryAttach();
     }, 5000));
@@ -836,8 +991,38 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
   }
 
   // Option « Ouvrir dans Google Drive » pour tout fichier du coffre monté par Drive View.
+  activeFolderPath() {
+    const file = this.app.workspace.getActiveFile && this.app.workspace.getActiveFile();
+    const parent = file && file.parent ? file.parent.path : "";
+    return parent === "/" ? "" : parent;
+  }
+
+  openCreateModal(mimeType, folderPath) {
+    if (!this.bridge || !this.bridge.dv) {
+      new obsidian.Notice("Liens fichiers Google : Drive View n'est pas encore prêt.");
+      return null;
+    }
+    const modal = new CreateGoogleFileModal(this.app, this, mimeType, folderPath);
+    modal.open();
+    return modal;
+  }
+
   onFileMenu(menu, file) {
     try {
+      // Dossier : créer un Google Docs, Sheets ou Slides dedans.
+      if (menu && file instanceof obsidian.TFolder) {
+        if (!this.bridge || !this.bridge.dv) return;
+        if (isConfigOrInternalPath(file.path, this.app.vault.configDir)) return;
+        for (const [mime, icon] of CREATABLE) {
+          const info = nativeInfo(mime);
+          menu.addItem((item) => {
+            item.setTitle(`Nouveau ${info.label}`).setIcon(icon);
+            if (typeof item.setSection === "function") item.setSection("action");
+            item.onClick(() => this.openCreateModal(mime, file.path));
+          });
+        }
+        return;
+      }
       if (!menu || !(file instanceof obsidian.TFile)) return;
       if (!this.bridge || !this.bridge.dv) return;
       if (isConfigOrInternalPath(file.path, this.app.vault.configDir)) return;
@@ -912,5 +1097,7 @@ module.exports.__internals = {
   transformChanges,
   inspectDriveView,
   DriveViewBridge,
-  GoogleFileView
+  GoogleFileView,
+  CreateGoogleFileModal,
+  CREATABLE
 };
