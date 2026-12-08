@@ -390,6 +390,50 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// ---------------------------------------------------------------------------
+// Base locale de Drive View (IndexedDB)
+// Sur iPhone, iOS ferme la connexion quand Obsidian passe en arrière-plan. Drive View ne la rouvre
+// pas, et chaque écriture échoue ensuite avec « The database connection is closing ».
+// Le module rouvre la base et relance l'écriture une fois.
+// ---------------------------------------------------------------------------
+
+const IDB_METHODS = ["idbPut", "idbDelete", "idbClear", "idbGetAll", "idbGetAllWithKeys", "setEntriesBulk"];
+const IDB_STORES = ["entries", "contents", "meta"];
+
+function isIdbClosedError(err) {
+  if (!err) return false;
+  const name = err.name || "";
+  const message = String(err.message || err);
+  return name === "InvalidStateError" || /connection is clos|database connection|closing/i.test(message);
+}
+
+function openIdb(dbName) {
+  return new Promise((resolve, reject) => {
+    let req;
+    try {
+      // Sans numéro de version : on rouvre la base telle que Drive View l'a créée.
+      req = indexedDB.open(dbName);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onsuccess = () => {
+      const db = req.result;
+      const missing = IDB_STORES.filter((store) => !db.objectStoreNames.contains(store));
+      if (missing.length > 0) {
+        try {
+          db.close();
+        } catch (err) {}
+        reject(new Error(`base locale incomplète (${missing.join(", ")})`));
+        return;
+      }
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error || new Error("ouverture de la base locale impossible"));
+    req.onblocked = () => reject(new Error("ouverture de la base locale bloquée"));
+  });
+}
+
 class DriveViewBridge {
   constructor(plugin) {
     this.plugin = plugin;
@@ -403,6 +447,109 @@ class DriveViewBridge {
     this.catchUpDone = false;
     this.warned = new Set();
     this.timers = new Set();
+    this.closedDbs = new WeakSet();
+    this.watchedDbs = new WeakSet();
+    this.reopening = null;
+    // Protection de la base locale : installée à part, dès que Drive View a créé son cache,
+    // sans attendre le branchement complet ni dépendre de la version de Drive View.
+    this.guardInstalled = [];
+    this.guardedCache = null;
+  }
+
+  ensureIdbGuard(dv) {
+    try {
+      const cache = dv && dv.cache;
+      if (!cache) {
+        if (!dv && this.guardedCache) this.unguardIdb();
+        return false;
+      }
+      if (cache === this.guardedCache) return true;
+      if (this.guardedCache) this.unguardIdb();
+      this.guardedCache = cache;
+      this.guardIdb(cache);
+      return true;
+    } catch (err) {
+      console.error(LOG, "protection de la base locale impossible", err);
+      return false;
+    }
+  }
+
+  unguardIdb() {
+    this.uninstall(this.guardInstalled);
+    this.guardInstalled = [];
+    this.guardedCache = null;
+  }
+
+  // Au retour au premier plan, rouvre tout de suite la base si iOS l'a fermée.
+  checkIdbOnResume() {
+    const cache = this.guardedCache;
+    if (!cache || !cache.db || !this.closedDbs.has(cache.db)) return;
+    this.reopenIdb(cache).catch((err) => console.error(LOG, "réouverture de la base locale impossible", err));
+  }
+
+  // Note les connexions fermées par le système, pour les rouvrir avant la prochaine écriture.
+  watchIdb(db) {
+    if (!db || typeof db.addEventListener !== "function" || this.watchedDbs.has(db)) return;
+    this.watchedDbs.add(db);
+    db.addEventListener("close", () => {
+      this.closedDbs.add(db);
+      console.warn(LOG, "base locale de Drive View fermée par le système");
+    });
+  }
+
+  reopenIdb(cache) {
+    if (this.reopening) return this.reopening;
+    const old = cache.db;
+    this.reopening = openIdb(cache.dbName)
+      .then((db) => {
+        if (old && old !== db) {
+          this.closedDbs.add(old);
+          try {
+            old.close();
+          } catch (err) {}
+        }
+        this.watchIdb(db);
+        cache.db = db;
+        console.log(LOG, "base locale de Drive View rouverte");
+      })
+      .finally(() => {
+        this.reopening = null;
+      });
+    return this.reopening;
+  }
+
+  // Protège les accès de Drive View à sa base locale. Sans effet si Drive View change.
+  guardIdb(cache) {
+    if (typeof indexedDB === "undefined") return;
+    if (typeof cache.dbName !== "string" || !("db" in cache)) {
+      console.warn(LOG, "base locale de Drive View non reconnue, protection non installée");
+      return;
+    }
+    const bridge = this;
+    this.watchIdb(cache.db);
+    for (const name of IDB_METHODS) {
+      if (typeof cache[name] !== "function") continue;
+      const orig = this.install(cache, name, this.guardInstalled, async function () {
+        const args = arguments;
+        // La base peut ne pas encore être ouverte quand la protection s'installe.
+        bridge.watchIdb(cache.db);
+        if (cache.db && bridge.closedDbs.has(cache.db)) {
+          try {
+            await bridge.reopenIdb(cache);
+          } catch (err) {
+            console.error(LOG, "réouverture de la base locale impossible", err);
+          }
+        }
+        try {
+          return await orig.apply(cache, args);
+        } catch (err) {
+          if (!isIdbClosedError(err)) throw err;
+          console.warn(LOG, `base locale fermée pendant ${name}, nouvelle tentative`);
+          await bridge.reopenIdb(cache);
+          return orig.apply(cache, args);
+        }
+      });
+    }
   }
 
   getDriveView() {
@@ -422,6 +569,7 @@ class DriveViewBridge {
   tryAttach() {
     try {
       const dv = this.getDriveView();
+      this.ensureIdbGuard(dv);
       if (!dv) {
         if (this.dv) this.restore();
         return false;
@@ -448,7 +596,10 @@ class DriveViewBridge {
   }
 
   // Remplace une méthode sur l'instance et renvoie la méthode d'origine.
-  install(target, name, wrapper) {
+  // Forme courte install(target, name, wrapper) : liste du branchement principal.
+  install(target, name, listOrWrapper, maybeWrapper) {
+    const list = typeof listOrWrapper === "function" ? this.installed : listOrWrapper;
+    const wrapper = typeof listOrWrapper === "function" ? listOrWrapper : maybeWrapper;
     const own = Object.prototype.hasOwnProperty.call(target, name);
     let previous = target[name];
     if (own && previous && previous.__gfl === true) {
@@ -459,7 +610,7 @@ class DriveViewBridge {
     const hadOwn = Object.prototype.hasOwnProperty.call(target, name);
     wrapper.__gfl = true;
     target[name] = wrapper;
-    this.installed.push({ target, name, wrapper, hadOwn, previous });
+    list.push({ target, name, wrapper, hadOwn, previous });
     return previous;
   }
 
@@ -617,6 +768,8 @@ class DriveViewBridge {
       }
     });
 
+    this.ensureIdbGuard(dv);
+
     this.dv = dv;
     console.log(LOG, `branché sur Drive View ${dv.manifest.version}`);
     this.scheduleCatchUp(dv, 4000);
@@ -662,8 +815,8 @@ class DriveViewBridge {
     return true;
   }
 
-  restore() {
-    for (const item of this.installed.slice().reverse()) {
+  uninstall(list) {
+    for (const item of list.slice().reverse()) {
       try {
         if (Object.prototype.hasOwnProperty.call(item.target, item.name) && item.target[item.name] === item.wrapper) {
           if (item.hadOwn) item.target[item.name] = item.previous;
@@ -673,6 +826,11 @@ class DriveViewBridge {
         console.error(LOG, err);
       }
     }
+  }
+
+  // Retire le branchement principal. La protection de la base locale reste en place.
+  restore() {
+    this.uninstall(this.installed);
     this.installed = [];
     this.dv = null;
   }
@@ -1030,6 +1188,19 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
       // Phase de capture : un clic simple dans l'explorateur ouvre directement Google, sans onglet.
       this.registerDomEvent(document, "click", (evt) => this.onDocumentClick(evt), true);
     }
+    // Protection de la base locale de Drive View au plus tôt : avant que Drive View ne
+    // se connecte à Google Drive au démarrage (vérification toutes les 100 ms pendant 60 s).
+    const guardStarted = Date.now();
+    const guardPoll = window.setInterval(() => {
+      const done = this.bridge.ensureIdbGuard(this.bridge.getDriveView());
+      if (done || Date.now() - guardStarted > 60000) window.clearInterval(guardPoll);
+    }, 100);
+    this.registerInterval(guardPoll);
+    if (typeof document !== "undefined") {
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (document.visibilityState === "visible") this.bridge.checkIdbOnResume();
+      });
+    }
     this.bridge.tryAttach();
     this.app.workspace.onLayoutReady(() => {
       this.bridge.tryAttach();
@@ -1052,7 +1223,11 @@ class GoogleFilesLinksPlugin extends obsidian.Plugin {
 
   onunload() {
     if (this.bridge) {
-      this.bridge.detach().catch((err) => console.error(LOG, err));
+      const bridge = this.bridge;
+      bridge
+        .detach()
+        .catch((err) => console.error(LOG, err))
+        .finally(() => bridge.unguardIdb());
     }
   }
 
@@ -1224,6 +1399,8 @@ module.exports.__internals = {
   buildVaultTree,
   transformChanges,
   inspectDriveView,
+  isIdbClosedError,
+  openIdb,
   DriveViewBridge,
   GoogleFileView,
   CreateGoogleFileModal,
